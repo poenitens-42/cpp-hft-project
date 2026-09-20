@@ -3,13 +3,13 @@
 #include <iostream>
 #include <cstring>
 
-// ============================================================
-// itch_messages_test.cpp
-//
-// Builds synthetic wire-format bytes for each ITCH message type
-// and verifies the accessor methods decode them correctly.
-// Not a unit test framework — readable assertions that print.
-// ============================================================
+/* 
+    itch_messages_test.cpp
+
+     Builds synthetic wire-format bytes for each ITCH message type
+     and verifies the accessor methods decode them correctly.
+     Not a unit test framework — readable assertions that print.
+*/
 
 using namespace hft::itch;
 
@@ -216,9 +216,9 @@ void test_system_event() {
 
 void test_all_struct_sizes() {
     std::cout << "\n--- test_all_struct_sizes ---\n";
-    // Redundant with the static_asserts in the header, but makes the
-    // full set visible in one place and fails loudly at runtime too
-    // if someone weakens a static_assert during a refactor.
+    /* Redundant with the static_asserts in the header, but makes the
+       full set visible in one place and fails loudly at runtime too
+       if someone weakens a static_assert during a refactor.*/
     assert(sizeof(SystemEventMsg) == 12);
     assert(sizeof(AddOrderMsg) == 36);
     assert(sizeof(AddOrderMPIDMsg) == 40);
