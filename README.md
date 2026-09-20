@@ -144,11 +144,3 @@ For low-latency experiments (see "OS tuning" above for what actually helped on t
 - GCC 13.3.0, C++20
 - ASIO 1.24.0 standalone, no Boost
 
-## Roadmap
-
-- [ ] Matching engine (price-time priority, partial fills, IOC/FOK)
-- [x] ITCH feed parser — validated against real 109.4M-message historical BX data, byte-exact
-- [ ] Lock-free SPSC queue for the order pipeline
-- [x] Core pinning/isolation, measured not assumed (see OS tuning)
-- [x] kdb+/q C API integration (connect/execute/disconnect, isolated to one TU)
-- [ ] DPDK / kernel bypass (kernel TCP stack is the confirmed bottleneck, per the RTT-vs-processing split above)
