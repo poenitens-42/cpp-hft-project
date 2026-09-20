@@ -2,11 +2,11 @@
 #include <cassert>
 #include <iostream>
 
-// ============================================================
-// order_book_test.cpp
-//
-// Exercises the LOB with realistic ES futures scenarios.
-// Not a unit test framework — readable assertions that print
+/*
+order_book_test.cpp
+
+Exercises the LOB with realistic ES futures scenarios.
+Not a unit test framework — readable assertions that print */
 
 
 using namespace hft;
