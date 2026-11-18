@@ -5,7 +5,7 @@
 
 // Wire protocol — shared between bench_client and hft_app
 //
-// Both structs are exactly one cache line (64 bytes) or half (32 bytes).
+// OrderMsg is 64 bytes, AckMsg is 32 bytes.
 // Fixed size = no framing overhead, no dynamic alloc, no strlen.
 //
 // IMPORTANT: both sides must be compiled with the same struct layout.
@@ -13,8 +13,8 @@
 // but since all fields are naturally aligned this makes no difference
 
 namespace hft::wire {
-/* Msg - Type to distinguish from ADD and CANCEL ( needed otherwise its just monotonically adding which 
- * will saturate the price-levels */ 
+/* Msg - Type to distinguish from ADD and CANCEL ( needed otherwise its just monotonically adding which
+ * will saturate the price-levels */
 
 	enum class MsgType : uint8_t {
 		 ADD = 0,
@@ -25,11 +25,11 @@ namespace hft::wire {
 // OrderMsg — client → server (64 bytes = 1 cache line)
 // ------------------------------------------------------------
 struct __attribute__((packed)) OrderMsg {
-    uint64_t order_id;       // unique per message
-    double   price;          // real price (e.g. 4500.25)
-    int32_t  quantity;       // number of contracts
-    uint8_t  is_bid;         // 1 = bid , 0 = ASK 
-	uint8_t type ;           // ADD or CANCEL 
+    uint64_t order_id;       // unique per order; CANCEL needs only this
+    int64_t  price_ticks;    // integer ticks (ES: price / 0.25). No float on the wire.
+    int32_t  quantity;       // number of contracts (ADD only)
+    uint8_t  is_bid;         // 1 = bid, 0 = ask (ADD only)
+    uint8_t  type;           // MsgType: ADD or CANCEL
     uint8_t  pad[42];        // padding to 64 bytes
 
     static constexpr std::size_t SIZE = 64;
@@ -49,8 +49,9 @@ struct __attribute__((packed)) AckMsg {
     uint64_t order_id;       // echoed back for matching
     uint64_t t1;             // RDTSC just BEFORE LOB add_order()
     uint64_t t2;             // RDTSC just AFTER  LOB add_order()
-    uint8_t  accepted;       // 1 = LOB accepted, 0 = rejected (level full)
-    uint8_t  pad[7];         // padding to 32 bytes
+    uint8_t  accepted;       // 1 = LOB returned Result::Ok
+    uint8_t  result;         // hft::Result code, so the client can see why
+    uint8_t  pad[6];         // padding to 32 bytes
 
     static constexpr std::size_t SIZE = 32;
 };

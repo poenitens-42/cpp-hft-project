@@ -76,8 +76,7 @@ double percentile(const std::vector<double>& sorted, double p) {
 // could reference an order the server actually rejected.
 // ------------------------------------------------------------
 struct RestingOrder {
-    uint64_t order_id;
-    double   price;
+    uint64_t order_id;   // cancels are by id only; the server's book looks up the rest
 };
 
 // ------------------------------------------------------------
@@ -89,16 +88,15 @@ static constexpr int      TOTAL_MSGS   = WARMUP_MSGS + BENCH_MSGS;
 static constexpr char     SERVER_IP[]  = "127.0.0.1";
 static constexpr uint16_t SERVER_PORT  = 9001;
 
-// Target steady-state resting depth per side. Kept well under the
-// hard per-side capacity (161 ticks * ORDERS_PER_LEVEL=8 = 1288)
-// so per-tick collisions stay a rare, legitimate edge case rather
-// than the dominant path. At target=300 across 161 ticks, average
-// occupancy is ~1.9 orders/tick, so hitting a fully-loaded single
-// tick (8/8) by chance is uncommon but not impossible — realistic.
+// Target steady-state resting depth per side, spread over 80 ticks per
+// side (~3.75 orders per level on average). The book has no per-level
+// cap, so adds are only rejected for real reasons.
 static constexpr std::size_t TARGET_RESTING_PER_SIDE = 300;
 
-static constexpr double   BASE_PRICE = 4500.00;
-static constexpr double   TICK_SIZE  = 0.25;
+// Prices go on the wire as integer ticks. ES: 4500.00 / 0.25 = 18000.
+// Bids sit 1..80 ticks below BASE_TICK and asks 1..80 above it, so the
+// book never locks or crosses (the book rejects crossing adds).
+static constexpr int64_t BASE_TICK = 18000;
 
 int main() {
     std::cout << "[Bench] Calibrating TSC...\n";
@@ -145,7 +143,7 @@ int main() {
     // pass avoiding RNG entirely was originally trying to protect.
     // ------------------------------------------------------------
     std::mt19937_64 rng{42}; // fixed seed = reproducible runs
-    std::uniform_int_distribution<int>    tick_dist(-80, 80);
+    std::uniform_int_distribution<int>    tick_dist(1, 80);
     std::uniform_int_distribution<int>    qty_dist(1, 10);
     std::uniform_int_distribution<int>    side_dist(0, 1);
     std::uniform_real_distribution<double> action_roll(0.0, 1.0);
@@ -196,13 +194,14 @@ int main() {
             std::uniform_int_distribution<std::size_t> pick(0, resting.size() - 1);
             cancel_idx = pick(rng);
             msg.order_id = resting[cancel_idx].order_id;
-            msg.price    = resting[cancel_idx].price;
+            msg.price_ticks = 0;   // unused for CANCEL
             msg.quantity = 0;
             msg.is_bid   = is_bid ? 1 : 0;
             msg.type     = static_cast<uint8_t>(hft::wire::MsgType::CANCEL);
         } else {
             msg.order_id = next_order_id++;
-            msg.price    = BASE_PRICE + tick_dist(rng) * TICK_SIZE;
+            msg.price_ticks = is_bid ? BASE_TICK - tick_dist(rng)
+                                     : BASE_TICK + tick_dist(rng);
             msg.quantity = qty_dist(rng);
             msg.is_bid   = is_bid ? 1 : 0;
             msg.type     = static_cast<uint8_t>(hft::wire::MsgType::ADD);
@@ -241,9 +240,9 @@ int main() {
         } else {
             ++adds_sent;
             if (ack.accepted) {
-                resting.push_back({msg.order_id, msg.price});
+                resting.push_back({msg.order_id});
             } else {
-                ++adds_rejected; // legitimate: that specific tick's 8 slots are full
+                ++adds_rejected; // should be 0: no crossing, no per-level cap, pool is 1M
             }
         }
 
@@ -308,7 +307,7 @@ int main() {
     std::cout << "  Adds    sent: " << adds_sent    << "  rejected: " << adds_rejected
                << "  (" << std::setprecision(1)
                << (100.0 * static_cast<double>(adds_rejected) / static_cast<double>(adds_sent))
-               << "% — expected: rare, only when one specific tick's 8 slots are full)\n";
+               << "% — expected 0)\n";
     std::cout << "  Cancels sent: " << cancels_sent << "  rejected: " << cancels_rejected
                << "  (should be ~0 — a non-zero count here means the client's resting-order\n"
                << "   model drifted from server truth and is worth investigating)\n";

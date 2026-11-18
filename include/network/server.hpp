@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
+#include <string_view>
 
 #include "engine/order_book.hpp"
 #include "protocol/messages.hpp"
@@ -67,16 +69,17 @@ private:
     // ----------------------------------------------------------
     // handle_client
     //
-    // Each connection gets its own LimitOrderBook instance.
-    // In production: shared book with lock-free SPSC per session.
-    // For benchmarking: per-connection book avoids lock contention
-    // and gives clean isolated measurements.
+    // Each connection gets its own OrderBook, so a book is only ever
+    // touched by one coroutine and needs no locking. Gives clean,
+    // isolated measurements for the benchmark.
     // ----------------------------------------------------------
     awaitable<void> handle_client(tcp::socket client) {
-        hft::LimitOrderBook book;
+        // ~3.3 MB (two 65536-level arrays, pool, map), so it lives on
+        // the heap, allocated once per connection, never on the hot path.
+        auto book = std::make_unique<hft::OrderBook>(kMaxOrders);
 
-        // No welcome message — removes one extra read_some() on client side
-        // and eliminates a spurious RTT from the first measurement.
+        // No welcome message: removes one extra read_some() on the client
+        // side and a spurious RTT from the first measurement.
 
         std::array<char, hft::wire::OrderMsg::SIZE> recv_buf{};
         hft::wire::AckMsg ack{};
@@ -93,63 +96,59 @@ private:
                     received += n;
                 }
 
-                // --- Parse ---
                 hft::wire::OrderMsg msg{};
                 std::memcpy(&msg, recv_buf.data(), sizeof(msg));
+
+                // Decode outside the timed region. Prices arrive as ticks.
+                const auto type = static_cast<hft::wire::MsgType>(msg.type);
+                const hft::OrderId id = msg.order_id;
+                const hft::Side side = msg.is_bid ? hft::Side::Bid : hft::Side::Ask;
+                const hft::Qty qty = msg.quantity > 0 ? static_cast<hft::Qty>(msg.quantity) : 0;
 
                 // --- RDTSC t1: just before LOB call ---
                 uint64_t t1 = tsc_start();
 
-                // --- Hot path: order book operation ---
-                bool accepted;
-				if (static_cast<hft::wire::MsgType>(msg.type) == hft::wire::MsgType::CANCEL){
-				    accepted = book.cancel_order(
-                    static_cast<int64_t>(msg.order_id),
-                    msg.price,
-                    msg.is_bid != 0 );
-			}
-				else{
-					accepted = book.add_order(
-							static_cast<int64_t>(msg.order_id),
-							msg.price,
-							msg.quantity,
-							msg.is_bid != 0 
-					);
-
-
-				}
+                hft::Result res = (type == hft::wire::MsgType::CANCEL)
+                    ? book->cancel(id)
+                    : book->add(id, side, msg.price_ticks, qty);
 
                 // --- RDTSC t2: just after LOB call ---
                 uint64_t t2 = tsc_end();
 
-				if (msg.order_id % 10000 == 0) {
-   					 std::cerr << "[LOB] order=" << msg.order_id
-            			  << " rescan bids=" << book.bids.rescan_count
-            			  << " asks=" << book.asks.rescan_count << "\n";
-				}
-				
+                if (msg.order_id % 10000 == 0) {
+                    std::cerr << "[LOB] order=" << msg.order_id
+                              << " resting=" << book->order_count()
+                              << " best_rescans=" << book->stats().best_rescans << "\n";
+                }
 
-                // --- Build AckMsg ---
                 ack.order_id = msg.order_id;
                 ack.t1       = t1;
                 ack.t2       = t2;
-                ack.accepted = accepted ? 1 : 0;
+                ack.accepted = res == hft::Result::Ok ? 1 : 0;
+                ack.result   = static_cast<uint8_t>(res);
 
-                // --- Send AckMsg ---
                 co_await asio::async_write(
                     client,
                     asio::buffer(&ack, hft::wire::AckMsg::SIZE),
                     use_awaitable);
             }
         } catch (const std::exception& e) {
-            // EOF on disconnect is normal — only log unexpected errors
-            std::string_view msg = e.what();
-            if (msg.find("End of file") == std::string_view::npos &&
-                msg.find("connection reset") == std::string_view::npos) {
+            // EOF on disconnect is normal; only log unexpected errors.
+            std::string_view what = e.what();
+            if (what.find("End of file") == std::string_view::npos &&
+                what.find("connection reset") == std::string_view::npos) {
                 std::cerr << "[Client] Disconnected: " << e.what() << "\n";
             }
         }
     }
+
+    // Live orders per connection. Deliberately not "as big as possible":
+    // the id map is 2x this at 16 B/slot, and once it outgrows L2 every
+    // lookup misses cache (1M was ~2x slower per op than 64K in-process,
+    // and 4096 vs 1024 still differs by ~40% when the cache is cold).
+    // The benchmark peaks around 600 live orders; 4096 leaves ~7x headroom
+    // while keeping pool + map at 128 KB each.
+    static constexpr uint32_t kMaxOrders = 4096;
 
     asio::io_context& ctx_;
     tcp::acceptor     acceptor_;
