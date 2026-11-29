@@ -18,4 +18,6 @@ src/order_book_test
 *.a
 *.so
 *.out
-cd
+
+# kdb+ HDB written by q/save_hdb.q
+hdb/

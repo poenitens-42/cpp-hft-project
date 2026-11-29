@@ -1,15 +1,18 @@
-#include "engine/order_book.hpp"
-#include <cassert>
-#include <iostream>
-
-/*
-order_book_test.cpp
-
-Exercises the LOB with realistic ES futures scenarios.
-Not a unit test framework — readable assertions that print */
-
-
-using namespace hft;
+// order_book_test.cpp
+//
+// 1. Scenario tests, including regressions for the old book's bugs
+//    (FIFO broken after cancel, wraparound evicting live orders,
+//    crossed book accepted, cancel needing price + side).
+// 2. Brute-force checks of LevelBitmap and OrderMap against naive
+//    implementations.
+// 3. Differential fuzz: millions of random ops applied to both the book
+//    and a slow, obviously correct reference model (std::map + std::list).
+//    Every result code, best price and order count must match after every
+//    op, and the full book (every level, every queue, every qty) is
+//    compared periodically.
+//
+// CHECK aborts regardless of NDEBUG, so this can't silently pass in a
+// Release build.
 
 #include "engine/order_book.hpp"
 
