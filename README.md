@@ -104,11 +104,65 @@ Tested against a real 3.28 GB historical BX ITCH file (March 2, 2020, ~109.4M me
 
 Also checked the Price Improvement Indicator ('N') message specifically against the official BX spec (section 4.7) — 20-byte fixed layout, unchanged from its introduction in July 2014 through this dataset's date and the current spec, confirmed via the spec's own revision log rather than just trusting the clean parse.
 
-## Build
+One config was tested with `isolcpus=6,7` before realizing those are two SMT sibling threads on the *same* physical core, not independent cores — that one regressed hard (max 139.99 µs) from L1/L2/front-end contention. Confirmed via `lscpu -e` and switched to actual non-sibling cores (6, 10) for the numbers above.
 
-    mkdir build && cd build
-    cmake ..
-    make -j$(nproc)
+### Limit order book
+
+`hft::OrderBook` (`include/engine/order_book.hpp`). Single instrument, single-threaded, integer ticks, no heap allocation after construction.
+
+- **Price levels**: a dense array of 65,536 levels per side, indexed by `price - base`. `base` is fixed when the book is anchored (explicitly, or centred on the first order's price). Every price in the window has its own slot, so two prices can never share one. A price outside the window gets an explicit `OutOfRange`; nothing is ever evicted. 65,536 ES ticks is +/- 8,192 points, far beyond any session.
+- **Queue per level**: an intrusive doubly linked FIFO. Append at the tail and unlink from anywhere are O(1), and arrival order is exact.
+- **Order nodes**: 32 bytes each (two per cache line), from a fixed-capacity pool with a LIFO free list. All memory is allocated and written in the constructor, so the hot path never calls malloc or takes a first-touch page fault. Links are 32-bit pool indices instead of pointers.
+- **Order id lookup**: a flat open-addressing table (linear probing, Fibonacci hashing, backward-shift deletion so there are no tombstones). Cancel, execute, reduce and replace need only the id, which is how ITCH delivers them.
+- **Best price**: tracked directly. When the best level empties, a two-level bitmap (one bit per level, one bit per non-empty 64-bit word) finds the next one with `tzcnt`/`lzcnt` instead of walking levels.
+- **Operations**: `add`, `cancel`, `reduce`/`execute` (keeps queue position), `amend` (a decrease keeps priority, an increase goes to the back), `replace` (ITCH 'U'). Each one either fully succeeds or changes nothing, and returns a `Result` code.
+- **Not a matching engine**: an add that would lock or cross the book returns `WouldCross`. A single-venue feed like ITCH never crosses, so during replay that would signal a bug.
+- Negative prices work (ticks are signed).
+
+**Testing**: scenario tests (including regressions for each bug the old book had), brute-force checks of the bitmap and hash table against naive versions, and a differential fuzz that applies about 1.4M random add/cancel/reduce/amend/replace operations to both the book and a slow reference model (`std::map` + `std::list`). Every result code, best price and order count must match after every operation, and every level, queue order and quantity is compared periodically. Runs clean under ASan/UBSan. To check that the tests can actually catch bugs, eight bugs were planted on purpose (wrong queue end, amend keeping priority, bitmap off-by-one, stale summary bit, broken hash delete, locked book allowed, level qty not updated, rescan skipping a level). All eight made the tests fail.
+
+**What the old book got wrong** (each now has a regression test):
+1. A new order reused the first free slot, so it could jump ahead of older orders at the same price. Price-time priority was broken.
+2. Prices 1,024 ticks apart shared a slot, and adding one silently deleted the other's live orders.
+3. Crossed books were accepted, and `spread()` then returned -1, the same value as "empty".
+4. Cancel needed price and side, which ITCH delete/execute messages don't carry.
+
+**Performance on the Ryzen 7 7730U** (Ubuntu, kernel booted with `isolcpus=6,10`, server pinned to core 6, client to core 10, GCC, `-O3 -march=native`).
+
+Old book vs new book over TCP (`bench_client`), same settings, 3 alternating runs each. Values are per run:
+
+| LOB processing (ns) | Old book | New book |
+|---|---|---|
+| Mean | 48 / 50 / 53 | 53 / 48 / 61 |
+| p50 | 50 / 40 / 50 | 50 / 50 / 50 |
+| p90 | 60 / 60 / 70 | 70 / 60 / 120 |
+| p99 | 140 / 160 / 180 | 130 / 80 / 310 |
+| p99.9 | 641 / 611 / 761 | 741 / 581 / 871 |
+| RTT mean (µs) | 18.40 / 18.51 / 18.71 | 18.27 / 18.18 / 18.57 |
+
+Same median. Mean about 4 ns higher for the new book, inside the run-to-run spread. The tail is inconclusive: one new-book run was the worst of the six at p99, another was the best. Since the new book also does an id lookup per op and is correct, the result is "no measurable cost at the median".
+
+In-process (`book_bench`, 2M ops, no sockets):
+
+| max orders (id map size) | throughput, median of 5 | batched p50 | batched p99 | batched p99.9 |
+|---|---|---|---|---|
+| 4,096 (128 KB) | 14.5 ns/op (68.9 M ops/s) | 10.6 ns | 14.6 ns | 31.5 ns |
+| 65,536 (2 MB) | 15.7 ns/op (63.6 M ops/s) | 11.6 ns | 16.8 ns | 58.5 ns |
+
+"Batched" = average per op within blocks of 64 ops, which stays accurate despite the coarse TSC (see below).
+
+**Same comparison on a 2-vCPU cloud VM** (Xeon @ 2.1 GHz). This machine behaved very differently, which is worth knowing:
+
+| Book | max orders (id map size) | ns/op | single-op p50 |
+|---|---|---|---|
+| Old fixed-slot book | n/a (no id map) | 32.9 | 30.5 ns |
+| New | 4,096 (128 KB) | 17.8 | 23.8 ns |
+| New | 65,536 (2 MB) | 27.3 | 51.4 ns |
+| New | 1,048,576 (32 MB) | 44.6 | 140.0 ns |
+
+The old book also rejected 16k of those ops (full levels), so it did less work. Inside the TCP server on that VM, the new book's LOB p50 was about 2x the old one's (~180 vs ~85 ns, server pinned). On the Ryzen there was no such gap. The likely difference is cache: the VM has a 2 MB L2 per core and a noisy shared L3, while the Ryzen has 512 KB L2 and a 16 MB L3 that holds the whole book.
+
+**Timer resolution caveat.** On the Ryzen 7 7730U the TSC advances in ~20-cycle (10 ns) jumps, with a +1 bump when it is read twice within one jump (seen directly: steps between consecutive reads are 1, 19, 20, 39, 40, 59 cycles). Any single measurement is therefore only accurate to about +/-10 ns. Means and throughput are unaffected, because averaging over many samples cancels the jumps out, but single-op percentiles snap to multiples of 10 ns. That includes the server-side LOB processing percentiles in the TCP benchmark. `book_bench` detects a coarse TSC, says so, and also reports batched latency (blocks of 64 ops), which stays accurate.
 
     ./hft_app             # run server
     ./bench_client        # run benchmark, separate terminal

@@ -34,18 +34,16 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(asio)
 
-# ------------------------------------------------------------
-# kdb+ C API static object — must exist locally, see README
-# (third_party/kdb/c.o is NOT committed; download per-platform
-#  from https://github.com/KxSystems/kdb/tree/master/c/c)
-# ------------------------------------------------------------
-set(KDB_C_OBJ ${CMAKE_CURRENT_SOURCE_DIR}/third_party/kdb/c.o)
-if(NOT EXISTS ${KDB_C_OBJ})
-    message(FATAL_ERROR
-        "Missing ${KDB_C_OBJ}. Download the platform c.o from "
-        "https://github.com/KxSystems/kdb/tree/master/c/c and place it "
-        "at third_party/kdb/c.o before configuring.")
+# Tests: -O2 -g plus optional ASan/UBSan (cmake -DHFT_SANITIZE=ON ..)
+option(HFT_SANITIZE "Build tests with AddressSanitizer + UBSan" OFF)
+set(HFT_TEST_OPTIONS -O2 -g -UNDEBUG -Wall -Wextra -Wpedantic)
+set(HFT_TEST_LINK_OPTIONS "")
+if(HFT_SANITIZE)
+    list(APPEND HFT_TEST_OPTIONS -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    list(APPEND HFT_TEST_LINK_OPTIONS -fsanitize=address,undefined)
 endif()
+
+enable_testing()
 
 # ------------------------------------------------------------
 # Sources — explicit list, NOT GLOB
@@ -82,14 +80,23 @@ target_compile_definitions(bench_client PRIVATE ASIO_STANDALONE ASIO_HAS_CO_AWAI
 add_executable(order_book_test
     src/tests/order_book_test.cpp
 )
-target_compile_options(order_book_test PRIVATE -UNDEBUG)
+target_compile_options(order_book_test PRIVATE ${HFT_TEST_OPTIONS})
+target_link_options(order_book_test PRIVATE ${HFT_TEST_LINK_OPTIONS})
 target_include_directories(order_book_test PRIVATE include)
+add_test(NAME order_book_test COMMAND order_book_test)
 
 add_executable(itch_messages_test
     src/tests/itch_messages_test.cpp
 )
-target_compile_options(itch_messages_test PRIVATE ${HFT_COMPILE_OPTIONS} -UNDEBUG)
+target_compile_options(itch_messages_test PRIVATE ${HFT_TEST_OPTIONS})
+target_link_options(itch_messages_test PRIVATE ${HFT_TEST_LINK_OPTIONS})
 target_include_directories(itch_messages_test PRIVATE include)
+add_test(NAME itch_messages_test COMMAND itch_messages_test)
+
+# In-process LOB benchmark: no sockets, measures the book alone.
+add_executable(book_bench src/benchmark/book_bench.cpp)
+target_compile_options(book_bench PRIVATE ${HFT_COMPILE_OPTIONS})
+target_include_directories(book_bench PRIVATE include)
 
 add_executable(itch_stats
     src/tools/itch_stats.cpp
@@ -97,21 +104,69 @@ add_executable(itch_stats
 target_compile_options(itch_stats PRIVATE ${HFT_COMPILE_OPTIONS})
 target_include_directories(itch_stats PRIVATE include)
 
+# Rebuild order books from an ITCH 5.0 file, report throughput + validation.
+add_executable(itch_replay
+    src/tools/itch_replay.cpp
+)
+target_compile_options(itch_replay PRIVATE ${HFT_COMPILE_OPTIONS})
+target_include_directories(itch_replay PRIVATE include)
+
+add_executable(market_data_tap_test
+    src/tests/market_data_tap_test.cpp
+)
+target_compile_options(market_data_tap_test PRIVATE ${HFT_TEST_OPTIONS})
+target_link_options(market_data_tap_test PRIVATE ${HFT_TEST_LINK_OPTIONS})
+target_include_directories(market_data_tap_test PRIVATE include src/tests)
+add_test(NAME market_data_tap_test COMMAND market_data_tap_test)
+
+add_executable(itch_replay_test
+    src/tests/itch_replay_test.cpp
+)
+target_compile_options(itch_replay_test PRIVATE ${HFT_TEST_OPTIONS})
+target_link_options(itch_replay_test PRIVATE ${HFT_TEST_LINK_OPTIONS})
+target_include_directories(itch_replay_test PRIVATE include src/tests)
+add_test(NAME itch_replay_test COMMAND itch_replay_test)
+
 # ------------------------------------------------------------
-# kdb+ smoke test — its OWN executable, separate from hft_app,i
-# so it doesn't collide with main.cpp's main() and doesn't force
-# every hft_app source to depend on k.h / KXVER.
+# kdb+ smoke test (optional). Built only if the kdb+ C API object is
+# present: third_party/kdb/c.o is NOT committed, download the platform
+# build from https://github.com/KxSystems/kdb (see README). Its own
+# executable, so main.cpp never depends on k.h / KXVER.
 # ------------------------------------------------------------
-add_executable(kdb_test
-    src/tests/kdb_test.cpp
-    src/analytics/kdb_client.cpp
-)
-target_compile_options(kdb_test PRIVATE ${HFT_COMPILE_OPTIONS} -UNDEBUG)
-target_include_directories(kdb_test PRIVATE
-    include
-    third_party/kdb
-)
-target_compile_definitions(kdb_test PRIVATE
-    KXVER=3
-)
-target_link_libraries(kdb_test PRIVATE ${KDB_C_OBJ})
+set(KDB_C_OBJ ${CMAKE_CURRENT_SOURCE_DIR}/third_party/kdb/c.o)
+if(EXISTS ${KDB_C_OBJ})
+    add_executable(kdb_test
+        src/tests/kdb_test.cpp
+        src/analytics/kdb_client.cpp
+    )
+    target_compile_options(kdb_test PRIVATE ${HFT_COMPILE_OPTIONS} -UNDEBUG)
+    target_include_directories(kdb_test PRIVATE include third_party/kdb)
+    target_compile_definitions(kdb_test PRIVATE KXVER=3)
+    target_link_libraries(kdb_test PRIVATE ${KDB_C_OBJ})
+
+    # ITCH -> rebuilt books -> trades + quotes -> q (needs a running q with q/schema.q)
+    find_package(Threads REQUIRED)
+    add_executable(itch_to_kdb
+        src/tools/itch_to_kdb.cpp
+        src/analytics/kdb_publisher.cpp
+    )
+    target_compile_options(itch_to_kdb PRIVATE ${HFT_COMPILE_OPTIONS})
+    target_include_directories(itch_to_kdb PRIVATE include)
+    target_include_directories(itch_to_kdb SYSTEM PRIVATE third_party/kdb)   # k.h isn't -Wpedantic clean
+    target_compile_definitions(itch_to_kdb PRIVATE KXVER=3)
+    target_link_libraries(itch_to_kdb PRIVATE ${KDB_C_OBJ} Threads::Threads)
+
+    # Publisher test: a forked fake q process, no real q needed
+    add_executable(kdb_publisher_test
+        src/tests/kdb_publisher_test.cpp
+        src/analytics/kdb_publisher.cpp
+    )
+    target_compile_options(kdb_publisher_test PRIVATE ${HFT_TEST_OPTIONS})
+    target_include_directories(kdb_publisher_test PRIVATE include)
+    target_include_directories(kdb_publisher_test SYSTEM PRIVATE third_party/kdb)
+    target_compile_definitions(kdb_publisher_test PRIVATE KXVER=3)
+    target_link_libraries(kdb_publisher_test PRIVATE ${KDB_C_OBJ} Threads::Threads)
+    add_test(NAME kdb_publisher_test COMMAND kdb_publisher_test)
+else()
+    message(STATUS "kdb+ c.o not found at ${KDB_C_OBJ}: skipping kdb_test, itch_to_kdb, kdb_publisher_test")
+endif()
