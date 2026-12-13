@@ -230,8 +230,8 @@ Where the 1.105 s goes:
 
 | Component | Cost | Total | Share |
 |---|---|---|---|
-| Framing | 2.0 ns x 109.4M messages | 0.213 s | 19% |
-| Decode + dispatch (routing - framing) | 5.2 ns x 109.4M messages | 0.575 s | 52% |
+| Framing | 1.9 ns x 109.4M messages | 0.213 s | 19% |
+| Decode + dispatch (routing - framing) | 5.3 ns x 109.4M messages | 0.575 s | 52% |
 | Book work (replay - routing) | 22.9 ns x 13.9M book messages | 0.317 s | 29% |
 
 The full day replays in about 1.1 s on one core. Book work per message (22.9 ns) is about 1.6x `book_bench`'s 14.5 ns/op; the replay also decodes each tracked message's fields, runs the priority check on every execution, checks for crossing after every add, and does real replaces. The bigger cost is now decode + dispatch: 87% of messages belong to untracked symbols but are still copied and decoded before being dropped. Reading `stock_locate` straight from the raw bytes and skipping untracked messages before the copy is the next thing to try and measure.
@@ -309,7 +309,7 @@ For low-latency experiments (see "OS tuning" above for what actually helped on t
 - No `using namespace` in headers — keeps TUs clean.
 - CMake sources listed explicitly, no GLOB (cmake won't pick up new files without a re-run).
 - Prices are integer ticks from the wire inward. Decimal conversion (`to_ticks`, using `llround`) only happens at the edges.
-- Standard Linux TCP stack, no kernel bypass yet (DPDK is future work).
+- Standard Linux TCP stack, no kernel bypass in this repo yet (DPDK is future work). A kernel-level receive path (eBPF/XDP and AF_XDP feed handler) lives in a separate repo: [hft_project](https://github.com/poenitens-42/hft_project).
 - The ~16 µs RTT vs ~50 ns LOB gap points straight at the kernel TCP stack as the bottleneck, not the order book — exactly what kernel bypass (DPDK/RDMA) would fix, and exactly why a blocking-socket design has the tuning ceiling it does above.
 
 ## Platform
